@@ -183,7 +183,7 @@ export function setupPlayerHandler(client) {
                 guildData.idleTimeout = setTimeout(() => {
                     try {
                         const currentPlayer = client.riffy.players.get(player.guildId);
-                        if (currentPlayer && !currentPlayer.playing && !currentPlayer.paused && !currentPlayer.current) {
+                        if (currentPlayer && !currentPlayer.playing && !currentPlayer.paused) {
                             currentPlayer.destroy();
                         }
                     } catch {
@@ -224,7 +224,7 @@ export function setupPlayerHandler(client) {
     });
 
     client.riffy.on('trackError', async (player, track, payload) => {
-        logger.error(`Track error in ${player.guildId} for "${track?.info?.title}":`, payload?.error || payload);
+        logger.error(`Track error in ${player.guildId} for "${track?.info?.title}":`, JSON.stringify(payload?.exception || payload?.error || payload));
         const guildData = getGuildMusicData(player.guildId);
         if (guildData.playerChannelId) {
             const channel = client.channels.cache.get(guildData.playerChannelId);
@@ -236,6 +236,8 @@ export function setupPlayerHandler(client) {
 
     client.riffy.on('trackStuck', async (player, track, payload) => {
         logger.warn(`Track stuck in ${player.guildId} for "${track?.info?.title}" (${payload?.thresholdMs}ms)`);
+        const channel = client.channels.cache.get(getGuildMusicData(player.guildId).playerChannelId);
+        channel?.send(`**${track?.info?.title || 'The track'}** stopped loading, so I skipped it. Try /play again or a different version.`).catch(() => null);
     });
 }
 
