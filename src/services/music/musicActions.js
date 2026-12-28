@@ -1,6 +1,7 @@
 import { once } from 'node:events';
 import { MessageFlags, PermissionFlagsBits } from 'discord.js';
 import { successEmbed } from '../../utils/embeds.js';
+import { logger } from '../../utils/logger.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
 import { botHasPermission } from '../../utils/permissionGuard.js';
 import { TitanBotError, ErrorTypes } from '../../utils/errorHandler.js';
@@ -16,6 +17,9 @@ import { refreshPlayerMessage } from './playerHandler.js';
 
 const YOUTUBE_URL_PATTERN = /(?:youtube\.com|youtu\.be)/i;
 const PLAYER_CONNECT_TIMEOUT_MS = 12_000;
+const SEARCH_TIMEOUT_MS = 8_000;
+
+let lastGoodNodeName = null;
 
 function getConnectedLavalinkNodes(client) {
     if (!client.riffy?.nodeMap) {
@@ -86,8 +90,84 @@ async function waitForPlayerConnection(player) {
 }
 
 async function startPlayback(player) {
-    await waitForPlayerConnection(player);
-    await player.play();
+    try {
+        await waitForPlayerConnection(player);
+        await player.play();
+    } catch (error) {
+        // A player that failed to start stays broken and would be reused by the
+        // next /play, so drop it and let the next attempt join from scratch.
+        logger.warn(`Could not start playback in guild ${player.guildId}: ${error.message}`);
+        player.destroy();
+        throw new TitanBotError(
+            'Playback failed to start',
+            ErrorTypes.CONFIGURATION,
+            'I could not start the music. Please run /play again.',
+        );
+    }
+}
+
+function isActive(player) {
+    return Boolean(player.playing || player.paused);
+}
+
+async function searchNode(client, node, query, requester) {
+    let timer;
+    try {
+        return await Promise.race([
+            client.riffy.resolve({ query, requester, node }),
+            new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error('search timed out')), SEARCH_TIMEOUT_MS);
+            }),
+        ]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+// The public nodes fail often, so try each connected one until a search works.
+async function searchTracks(client, preferredNode, query, requester) {
+    const rank = (node) => (node === preferredNode ? 0 : node.name === lastGoodNodeName ? 1 : 2);
+    const nodes = getConnectedLavalinkNodes(client).sort((a, b) => rank(a) - rank(b));
+    let answered = false;
+
+    for (const node of nodes) {
+        try {
+            const result = await searchNode(client, node, query, requester);
+            if (result.tracks?.length) {
+                lastGoodNodeName = node.name;
+                return { ...result, node };
+            }
+            answered ||= result.loadType === 'empty';
+        } catch (error) {
+            logger.warn(`Search failed on Lavalink node "${node.name}": ${error.message}`);
+        }
+    }
+
+    if (answered) {
+        throw new TitanBotError('No results', ErrorTypes.USER_INPUT, 'No results found for that query.');
+    }
+    throw new TitanBotError(
+        'Search failed',
+        ErrorTypes.CONFIGURATION,
+        'The music servers are not responding right now. Please try again shortly.',
+    );
+}
+
+// An existing player may be left over from earlier: move it to where the user is
+// and onto a working node before reusing it.
+async function reusePlayer(player, channelId, node) {
+    if (!isActive(player)) {
+        // Riffy keeps the finished track as `current`; moveTo would replay it.
+        player.current = null;
+        if (player.voiceChannel !== channelId) {
+            player.setVoiceChannel(channelId);
+        }
+    }
+
+    const nodeIsBad = !player.node.connected || (!isActive(player) && player.node !== node);
+    if (node && nodeIsBad && player.node !== node) {
+        await player.moveTo(node);
+    }
 }
 
 export function getPlayer(client, guildId) {
@@ -124,22 +204,29 @@ export function assertCanControl(member, player) {
     }
 }
 
-export async function ensurePlayer(client, interaction) {
+export async function ensurePlayer(client, interaction, node) {
     assertRiffyAvailable(client);
     assertLavalinkNodeAvailable(client);
     assertInVoice(interaction.member);
 
     const guildId = interaction.guild.id;
+    const channel = interaction.member.voice.channel;
+    assertBotVoicePermissions(channel);
     const guildData = getGuildMusicData(guildId);
     let player = getPlayer(client, guildId);
 
-    if (!player) {
-        player = client.riffy.createConnection({
+    if (player) {
+        await reusePlayer(player, channel.id, node);
+    } else {
+        const options = {
             guildId,
-            voiceChannel: interaction.member.voice.channel.id,
+            voiceChannel: channel.id,
             textChannel: interaction.channel.id,
             deaf: true,
-        });
+        };
+        player = node
+            ? client.riffy.createPlayer(node, options)
+            : client.riffy.createConnection(options);
         guildData.playerChannelId = interaction.channel.id;
     }
 
@@ -152,7 +239,8 @@ function isDuplicateTrack(player, track) {
     if (!uri) {
         return false;
     }
-    if (player.current?.info?.uri === uri) {
+    // `current` still holds the last track after the queue ends.
+    if (isActive(player) && player.current?.info?.uri === uri) {
         return true;
     }
     return player.queue.some((existing) => existing.info?.uri === uri);
@@ -162,32 +250,15 @@ export async function joinVoiceChannel(client, interaction) {
     assertRiffyAvailable(client);
     assertInVoice(interaction.member);
 
-    const guildId = interaction.guild.id;
-    const guildData = getGuildMusicData(guildId);
     const channel = interaction.member.voice.channel;
-    assertBotVoicePermissions(channel);
-    let player = getPlayer(client, guildId);
+    const existing = getPlayer(client, interaction.guild.id);
 
-    if (player && player.voiceChannel !== channel.id) {
-        try {
-            player.destroy();
-        } catch {
-            // player may already be gone
-        }
-        player = null;
+    // Move in place: destroying and recreating lets the old "left the channel"
+    // event from Discord destroy the new player.
+    if (existing && isActive(existing) && existing.voiceChannel !== channel.id) {
+        existing.setVoiceChannel(channel.id);
     }
-
-    if (!player) {
-        player = client.riffy.createConnection({
-            guildId,
-            voiceChannel: channel.id,
-            textChannel: interaction.channel.id,
-            deaf: true,
-        });
-        guildData.playerChannelId = interaction.channel.id;
-    }
-
-    player.setVolume(guildData.volume);
+    await ensurePlayer(client, interaction);
 
     return successEmbed(
         'Joined Voice Channel',
@@ -204,14 +275,16 @@ export async function playQuery(client, interaction, query) {
         );
     }
 
-    const { player, guildData } = await ensurePlayer(client, interaction);
+    assertRiffyAvailable(client);
+    assertLavalinkNodeAvailable(client);
+    assertInVoice(interaction.member);
 
-    const result = await client.riffy.resolve({
-        query,
-        requester: interaction.user,
-    });
-
-    const { loadType, tracks, playlistInfo } = result;
+    // Search before joining, so the player is created on a node that answered.
+    const current = getPlayer(client, interaction.guild.id);
+    const { loadType, tracks, playlistInfo, node } = await searchTracks(
+        client, current?.node, query, interaction.user,
+    );
+    const { player } = await ensurePlayer(client, interaction, node);
 
     if (loadType === 'playlist' || loadType === 'PLAYLIST_LOADED') {
         let added = 0;

@@ -32,6 +32,10 @@ export function initializeMusic(client) {
         },
         defaultSearchPlatform: lavalinkConfig.defaultSearchPlatform,
         restVersion: lavalinkConfig.restVersion,
+        // Riffy never resets its retry counter, so its default of 3 permanently
+        // drops a node after a couple of blips until the bot restarts.
+        reconnectTries: Infinity,
+        reconnectTimeout: 15_000,
         bypassChecks: {
             nodeFetchInfo: true,
         },
