@@ -8,7 +8,7 @@ import { InteractionHelper } from '../../utils/interactionHelper.js';
 import { replyUserError, ErrorTypes } from '../../utils/errorHandler.js';
 export default {
     data: new SlashCommandBuilder()
-    .setName("purge")
+    .setName("clear")
     .setDescription("Delete a specific amount of messages")
     .addIntegerOption((option) =>
       option
@@ -25,10 +25,10 @@ export default {
       flags: MessageFlags.Ephemeral,
     });
     if (!deferSuccess) {
-      logger.warn(`Purge interaction defer failed`, {
+      logger.warn(`Clear interaction defer failed`, {
         userId: interaction.user.id,
         guildId: interaction.guildId,
-        commandName: 'purge'
+        commandName: 'clear'
       });
       return;
     }
@@ -73,11 +73,11 @@ export default {
 
       setTimeout(() => {
         interaction.deleteReply().catch(err => 
-          logger.debug('Failed to auto-delete purge response:', err)
+          logger.debug('Failed to auto-delete clear response:', err)
         );
       }, 3000);
     } catch (error) {
-      logger.error('Purge command error:', error);
+      logger.error('Clear command error:', error);
       await replyUserError(interaction, { type: ErrorTypes.UNKNOWN, message: 'An unexpected error occurred during message deletion. Note: Messages older than 14 days cannot be bulk deleted.' });
     }
   }
