@@ -10,41 +10,95 @@ const RETRY_WINDOW_MS = 60_000;
 const SEARCH_TIMEOUT_MS = 8_000;
 const LENGTH_TOLERANCE_MS = 5_000;
 
-// Get a fresh copy of the track from another connected node, moving the player there.
-async function switchSource(riffy, player, track) {
-    const others = [...riffy.nodeMap.values()].filter((node) => node.connected && node !== player.node);
-    const node = others[0] || player.node;
-    let encoded = track.track;
-    let timer;
+// Like Riffy's moveTo, but a node that stopped answering can't block the move:
+// moveTo awaits the old node's cleanup and throws when that request fails.
+export async function moveToNode(player, node) {
+    const oldNode = player.node;
+    const { token, endpoint, sessionId } = player.connection.voice;
 
+    player.migrating = true;
     try {
-        const result = await Promise.race([
-            riffy.resolve({
-                query: `${track.info.title} ${track.info.author}`,
-                requester: track.info.requester,
-                node,
-            }),
+        // Not awaited: an unreachable node may take a long time to fail.
+        Promise.resolve(oldNode.rest.destroyPlayer(player.guildId)).catch(() => null);
+        player.node = node;
+        await node.rest.updatePlayer({
+            guildId: player.guildId,
+            data: { voice: { token, endpoint, sessionId } },
+        });
+        if (player.current) {
+            await node.rest.updatePlayer({
+                guildId: player.guildId,
+                data: {
+                    track: { encoded: player.current.track },
+                    position: player.position,
+                    paused: player.paused,
+                    volume: player.volume,
+                },
+            });
+        }
+    } finally {
+        player.migrating = false;
+    }
+}
+
+async function search(riffy, node, options) {
+    let timer;
+    try {
+        return await Promise.race([
+            riffy.resolve({ ...options, node }),
             new Promise((_, reject) => {
                 timer = setTimeout(() => reject(new Error('search timed out')), SEARCH_TIMEOUT_MS);
             }),
         ]);
-        // Only accept the same recording, never just the top result.
-        const match = result.tracks?.find((found) => found.info.uri === track.info.uri)
-            || result.tracks?.find((found) => found.info.title === track.info.title
-                && Math.abs(found.info.length - track.info.length) <= LENGTH_TOLERANCE_MS);
-        encoded = match?.track || encoded;
-    } catch (error) {
-        logger.warn(`Retry search failed on Lavalink node "${node.name}": ${error.message}`);
     } finally {
         clearTimeout(timer);
     }
+}
 
-    if (node !== player.node) {
-        // moveTo replays `current` if set; clear it so only the voice session moves.
+const normalize = (text) => String(text || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+
+// The same recording on SoundCloud: title and artist both named, same length.
+function isSameSong(found, track) {
+    const name = normalize(`${found.info.author} ${found.info.title}`);
+    return name.includes(normalize(track.info.title))
+        && name.includes(normalize(track.info.author.replace(/ - Topic$/, '')))
+        && Math.abs(found.info.length - track.info.length) <= LENGTH_TOLERANCE_MS;
+}
+
+// YouTube often refuses public nodes, so look for the song on SoundCloud, on
+// another node first. Moves the player to the node that answered.
+async function switchSource(riffy, player, track) {
+    const nodes = [...riffy.nodeMap.values()]
+        .filter((node) => node.connected)
+        .sort((a, b) => (a === player.node) - (b === player.node));
+    let target = null;
+    let encoded = track.track;
+
+    for (const node of nodes) {
+        try {
+            const result = await search(riffy, node, {
+                query: `${track.info.title} ${track.info.author}`,
+                source: 'scsearch',
+                requester: track.info.requester,
+            });
+            target ||= node;
+            const match = result.tracks?.find((found) => isSameSong(found, track));
+            if (match) {
+                target = node;
+                encoded = match.track;
+                break;
+            }
+        } catch (error) {
+            logger.warn(`Retry search failed on Lavalink node "${node.name}": ${error.message}`);
+        }
+    }
+
+    if (target && target !== player.node) {
+        // moveToNode replays `current` if set; clear it so only the voice session moves.
         const current = player.current;
         player.current = null;
         try {
-            await player.moveTo(node);
+            await moveToNode(player, target);
         } finally {
             player.current = current;
         }
@@ -96,10 +150,12 @@ export function attachTrackRecovery(riffy, player) {
             await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS_MS[attempt]));
             if (cancelled()) return;
 
-            // Replay as is first; after that, try a fresh copy from another node.
+            // Replay as is first; after that, look for another source.
             const encoded = attempt === 0 ? track.track : await switchSource(riffy, player, track);
             if (cancelled()) return;
 
+            // Later loops should use the source that is being tried now.
+            track.track = encoded;
             retries.get(track).at = Date.now();
             await player.node.rest.updatePlayer({
                 guildId: player.guildId,

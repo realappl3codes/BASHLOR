@@ -14,6 +14,7 @@ import {
     getQueuePageSize,
 } from './musicEmbeds.js';
 import { refreshPlayerMessage } from './playerHandler.js';
+import { moveToNode } from './trackRecovery.js';
 
 const YOUTUBE_URL_PATTERN = /(?:youtube\.com|youtu\.be)/i;
 const PLAYER_CONNECT_TIMEOUT_MS = 12_000;
@@ -166,7 +167,7 @@ async function reusePlayer(player, channelId, node) {
 
     const nodeIsBad = !player.node.connected || (!isActive(player) && player.node !== node);
     if (node && nodeIsBad && player.node !== node) {
-        await player.moveTo(node);
+        await moveToNode(player, node);
     }
 }
 
