@@ -1,8 +1,17 @@
-// Read-only audit of how well a server would hold up against a raid or a nuke.
-// Nothing here changes the server: each check only reads settings, roles and members.
+// Audit of how well a server would hold up against a raid or a nuke, plus the fixes the bot
+// can apply itself. runChecks only reads; planFixes changes nothing until a fix's run() is called.
 
-import { AutoModerationRuleTriggerType, GuildMFALevel, GuildVerificationLevel, PermissionFlagsBits } from 'discord.js';
-import { resolveLogChannel } from '../loggingService.js';
+import {
+  AutoModerationActionType,
+  AutoModerationRuleEventType,
+  AutoModerationRuleTriggerType,
+  ChannelType,
+  GuildMFALevel,
+  GuildVerificationLevel,
+  PermissionFlagsBits,
+  PermissionsBitField,
+} from 'discord.js';
+import { resolveLogChannel, setLogChannel, setLoggingEnabled } from '../loggingService.js';
 
 export const SCENARIOS = {
   raid: 'Raid (mass joins and spam)',
@@ -160,4 +169,113 @@ export function gradeFor(score) {
   if (score >= 60) return 'C';
   if (score >= 40) return 'D';
   return 'F';
+}
+
+// Good enough that nothing needs doing: no failed or unreadable check and grade A.
+export function isGoodToGo(checks) {
+  return checks.every((check) => check.status === 'pass' || check.status === 'warn') && scoreChecks(checks) >= 90;
+}
+
+const AUTOMOD_RULES = [
+  { type: AutoModerationRuleTriggerType.Spam, name: 'Block spam', label: 'Turn on the AutoMod spam filter' },
+  {
+    type: AutoModerationRuleTriggerType.MentionSpam,
+    name: 'Block mention spam',
+    label: 'Turn on the AutoMod mention limit (5 per message)',
+    triggerMetadata: { mentionTotalLimit: 5 },
+  },
+];
+
+const flagNames = (flags) => new PermissionsBitField(flags).toArray().join(', ');
+
+/**
+ * The changes the bot can safely make for this server. It never touches members, other bots'
+ * Administrator or role order: those can lock staff out or break bots, so a person decides.
+ * Takes the same input as runChecks, plus the database client.
+ * @returns {Array<{label: string, run: () => Promise<void>}>}
+ */
+export function planFixes({ client, guild, config, autoModRules }) {
+  const fixes = [];
+  const add = (label, run) => fixes.push({ label, run });
+  const reason = '/serverproof fix';
+  const everyone = guild.roles.everyone;
+  const me = guild.members.me;
+
+  if (guild.verificationLevel < GuildVerificationLevel.High) {
+    add('Set the verification level to High (new members wait 10 minutes before talking)',
+      () => guild.setVerificationLevel(GuildVerificationLevel.High, reason));
+  }
+
+  if (autoModRules !== null) {
+    for (const { type, name, label, triggerMetadata } of AUTOMOD_RULES) {
+      const existing = autoModRules.filter((rule) => rule.triggerType === type);
+      if (existing.some((rule) => rule.enabled)) continue;
+      // Discord allows one rule of each of these types, so re-enable it if it is there.
+      add(label, () => (existing.length
+        ? existing[0].setEnabled(true, reason)
+        : guild.autoModerationRules.create({
+          name,
+          eventType: AutoModerationRuleEventType.MessageSend,
+          triggerType: type,
+          triggerMetadata,
+          actions: [{ type: AutoModerationActionType.BlockMessage }],
+          enabled: true,
+          reason,
+        })));
+    }
+  }
+
+  const unsafe = [PermissionFlagsBits.MentionEveryone, ...DESTRUCTIVE];
+  const fromRole = [...unsafe, PermissionFlagsBits.CreateInstantInvite]
+    .filter((flag) => everyone.permissions.has(flag, false));
+  if (fromRole.length) {
+    add(`Remove from @everyone: ${flagNames(fromRole)}`,
+      () => everyone.setPermissions(new PermissionsBitField(everyone.permissions.bitfield).remove(fromRole), reason));
+  }
+
+  for (const channel of guild.channels.cache.values()) {
+    const allow = channel.permissionOverwrites?.cache.get(everyone.id)?.allow;
+    const flags = allow ? unsafe.filter((flag) => allow.has(flag, false)) : [];
+    if (!flags.length) continue;
+    const edits = Object.fromEntries(new PermissionsBitField(flags).toArray().map((name) => [name, null]));
+    add(`Remove @everyone override in #${channel.name}: ${flagNames(flags)}`,
+      () => channel.permissionOverwrites.edit(everyone, edits, { reason }));
+  }
+
+  for (const role of guild.roles.cache.values()) {
+    if (role.id === everyone.id || role.managed || role.position >= me.roles.highest.position) continue;
+    if (role.permissions.has(PermissionFlagsBits.Administrator)) continue;
+    if (!role.permissions.has(PermissionFlagsBits.ManageWebhooks, false)) continue;
+    add(`Remove Manage Webhooks from the ${role.name} role`, () => role.setPermissions(
+      new PermissionsBitField(role.permissions.bitfield).remove(PermissionFlagsBits.ManageWebhooks), reason));
+  }
+
+  const logChannel = resolveLogChannel(config, 'audit');
+  if (logChannel && guild.channels.cache.has(logChannel)) {
+    if (!config.logging?.enabled) {
+      add('Turn audit logging back on', async () => {
+        if (!await setLoggingEnabled(client, guild.id, true)) throw new Error('Could not save the setting');
+      });
+    }
+  } else {
+    add('Create a private #server-logs channel and log events there', async () => {
+      const channel = await guild.channels.create({
+        name: 'server-logs',
+        type: ChannelType.GuildText,
+        permissionOverwrites: [
+          { id: everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+          {
+            id: me.id,
+            allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks],
+          },
+        ],
+        reason,
+      });
+      const saved = await setLogChannel(client, guild.id, 'audit', channel.id)
+        && await setLoggingEnabled(client, guild.id, true);
+      if (!saved) throw new Error('Created the channel but could not save the setting');
+    });
+  }
+
+  return fixes;
 }
