@@ -164,6 +164,9 @@ const logger = createLogger({
     format.json()
   ),
   defaultMeta: { service: 'titan-bot' },
+  // The handlers below exit the process by default, so one stray rejection
+  // restarted the bot and cut off the music. app.js decides what is fatal.
+  exitOnError: false,
   transports: [
     new transports.DailyRotateFile({
       filename: path.join(__dirname, '../../logs/error-%DATE%.log'),
