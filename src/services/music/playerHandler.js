@@ -6,6 +6,7 @@ import {
     buildNowPlayingEmbed,
     buildPlayerButtonRows,
 } from './musicEmbeds.js';
+import { attachTrackRecovery } from './trackRecovery.js';
 
 const UPDATE_INTERVAL_MS = 15 * 1000;
 const IDLE_DISCONNECT_MS = 30 * 1000;
@@ -223,8 +224,16 @@ export function setupPlayerHandler(client) {
         }
     });
 
-    client.riffy.on('trackError', async (player, track, payload) => {
-        logger.error(`Track error in ${player.guildId} for "${track?.info?.title}":`, JSON.stringify(payload?.exception || payload?.error || payload));
+    client.riffy.on('playerCreate', (player) => attachTrackRecovery(client.riffy, player));
+
+    // Errors and stalls are retried silently; the channel only hears about it
+    // once every retry has failed (trackFailed).
+    client.riffy.on('trackError', (player, track, payload) => {
+        logger.warn(`Track error in ${player.guildId} for "${track?.info?.title}": ${JSON.stringify(payload?.exception || payload?.error || payload)}`);
+    });
+
+    client.riffy.on('trackFailed', (player, track) => {
+        logger.error(`Gave up on "${track?.info?.title}" in ${player.guildId} after retries`);
         const guildData = getGuildMusicData(player.guildId);
         if (guildData.playerChannelId) {
             const channel = client.channels.cache.get(guildData.playerChannelId);
@@ -234,10 +243,8 @@ export function setupPlayerHandler(client) {
         }
     });
 
-    client.riffy.on('trackStuck', async (player, track, payload) => {
+    client.riffy.on('trackStuck', (player, track, payload) => {
         logger.warn(`Track stuck in ${player.guildId} for "${track?.info?.title}" (${payload?.thresholdMs}ms)`);
-        const channel = client.channels.cache.get(getGuildMusicData(player.guildId).playerChannelId);
-        channel?.send(`**${track?.info?.title || 'The track'}** stopped loading, so I skipped it. Try /play again or a different version.`).catch(() => null);
     });
 }
 
