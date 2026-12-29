@@ -52,12 +52,15 @@ function describeScenario(checks) {
 async function inspect(client, guild) {
   await Promise.all([guild.fetch(), guild.roles.fetch(), guild.channels.fetch(), guild.members.fetchMe({ force: true })]);
 
+  // Discord rate limits full member requests, so only ask when the cache is incomplete.
   let partialMembers = false;
-  const members = await guild.members.fetch({ time: 30_000 }).catch((error) => {
-    logger.warn('ServerProof could not fetch all members', { guildId: guild.id, error: error.message });
-    partialMembers = true;
-    return guild.members.cache;
-  });
+  const members = guild.members.cache?.size >= guild.memberCount
+    ? guild.members.cache
+    : await guild.members.fetch({ time: 30_000 }).catch((error) => {
+      logger.warn('ServerProof could not fetch all members', { guildId: guild.id, error: error.message });
+      partialMembers = true;
+      return guild.members.cache;
+    });
   const autoModRules = await guild.autoModerationRules.fetch()
     .then((rules) => [...rules.values()])
     .catch(() => null);

@@ -259,6 +259,7 @@ export function planFixes({ client, guild, config, autoModRules }) {
     }
   } else {
     add('Create a private #server-logs channel and log events there', async () => {
+      const staffRole = guild.roles.cache.get(config.modRole);
       const channel = await guild.channels.create({
         name: 'server-logs',
         type: ChannelType.GuildText,
@@ -268,6 +269,9 @@ export function planFixes({ client, guild, config, autoModRules }) {
             id: me.id,
             allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks],
           },
+          ...(staffRole
+            ? [{ id: staffRole.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory] }]
+            : []),
         ],
         reason,
       });

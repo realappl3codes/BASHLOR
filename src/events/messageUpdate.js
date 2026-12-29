@@ -13,6 +13,9 @@ export default {
     try {
       if (!newMessage.guild || newMessage.author?.bot) return;
 
+      // The old text of a message sent before the last restart is unknown.
+      if (oldMessage.partial) return;
+
       if (oldMessage.content === newMessage.content) return;
 
       const metaLines = [

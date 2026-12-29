@@ -52,6 +52,10 @@ export default {
         formatLogLine('Message created', `<t:${Math.floor(message.createdTimestamp / 1000)}:R>`),
       ];
 
+      if (message.partial) {
+        metaLines.push(formatLogLine('Text', 'Unavailable. It was sent before my last restart, or I no longer have it.'));
+      }
+
       let messageBody = null;
       if (message.content) {
         messageBody = message.content.length > MAX_LOGGED_MESSAGE_CONTENT_LENGTH
